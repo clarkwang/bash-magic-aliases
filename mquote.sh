@@ -14,111 +14,98 @@ function _uplevel()
     eval "shift; $1"
 }
 
+#
+# by Gemini 4 Neon
+#
 function _quote()
 {
-    local str i ch ch2 ret
-    local safe_pat='@([-+=%@:,./[:word:]])'
-    local dq_needsEsc='@([\\"`$])'
-    local dq_safe='@([^\\!"`$])'
-    local left_quote=''
+    local vname str ret
 
-    str="$2"
-
-    printf -v ret '%q' "$str"
-    # Bash 3.2's %q can leave expansion-prone tildes (~) unquoted.
-    if [[ ( $ret == "$str" && $str != *'~'* ) || $ret == "\$'"* ]]; then
-        local "$1" && _uplevel -u "$1" "$1="'"$1"' "$ret"
-        return
+    if [[ $# == 2 ]]; then
+        vname="$1"
+        str="$2"
+    else
+        return 2
     fi
 
-    ret=''
-    for ((i = 0; i < ${#str}; ++i)); do
-        ch=${str:i:1}
-        ch2=${str:i+1:1}
-
-        # '..
-        if [[ $left_quote == \' ]]; then
-            # '.. + '
-            if [[ $ch == \' ]]; then
-                ret+="'\\'"
-                left_quote=''
-
-                # '.. + x
-            else
-                ret+="$ch"
-            fi
-
-            # "''..
-        elif [[ $left_quote == \" ]]; then
-            # "''.. + !
-            if [[ $ch == '!' ]]; then
-                ret+='"'
-                left_quote=''
-                (( i-- ))
-
-                # "''.. + $
-            elif [[ $ch == $dq_needsEsc ]]; then
-                # All attempts to optimize this have failed. DO NOT TRY!
-                ret+="\\$ch"
-
-                # "''.. + {x,'}
-            else
-                ret+="$ch"
-            fi
-
-            # .. + x
-        elif [[ $ch == $safe_pat ]]; then
-            ret+="$ch"
-
-            # no more chars
-        elif [[ -z $ch2 ]]; then
-            # .. + <space><END>
-            if [[ $ch == ' ' ]]; then
-                # We don't want the final result to end with <space> which
-                # is not copy-n-paste friendly.
-                ret+="' '"
-
-                # .. + ^<END>
-            else
-                ret+="\\$ch"
-            fi
-
-            # .. + '
-        elif [[ $ch == \' ]]; then
-            # .. + ''
-            if [[ $ch2 == \' ]]; then
-                ret+="\"'"
-                left_quote='"'
-
-                # .. + 'x
-            else
-                ret+="\\'"
-            fi
-
-            # .. + ^^
-            # .. + !^
-            # .. + !!
-        elif [[ $ch2 != \' ]]; then
-            ret+="'$ch"
-            left_quote="'"
-
-            # .. + ^'
-        elif [[ $ch2 == \' && $ch == $dq_safe ]]; then
-            ret+="\"$ch"
-            left_quote=\"
-
-            # .. + $'
-            # .. + !'
-        else
-            ret+="\\$ch"
-        fi
-    done
-
-    if [[ -n $left_quote ]]; then
-        ret+="$left_quote"
-    fi
-    if [[ -z $ret ]]; then
+    if [[ -z $str ]]; then
         ret="''"
+    else
+        printf -v ret '%q' "$str"
+        if [[ $ret == "\$'"* ]]; then
+            # Avoid Bash 3.2 interactive history expansion after \' inside $'...'
+            ret=${ret//!/\\041}
+        elif [[ $ret != "$str" || $str == *'~'* ]]; then
+            local safe_pat='[-+=%@:,./[:word:]]'
+            local dq_esc='[\\"`$]'
+            local INF=999999999
+            local u='' s='' d=''
+            local lu=0 ls=$INF ld=$INF
+            local base lbase nu ns nd lnu lns lnd
+            local i len=${#str} ch d_ch d_cost
+
+            for ((i = 0; i < len; ++i)); do
+                ch=${str:i:1}
+
+                # Best closed prefix before ch (Unquoted state)
+                base=$u lbase=$lu
+                if (( ls + 1 < lbase )); then
+                    base="${s}'" lbase=$(( ls + 1 ))
+                fi
+                if (( ld + 1 < lbase )); then
+                    base="${d}\"" lbase=$(( ld + 1 ))
+                fi
+
+                # State U: emit ch unquoted
+                if [[ $ch == $safe_pat ]]; then
+                    nu="${base}${ch}" lnu=$(( lbase + 1 ))
+                elif (( i == len - 1 )) && [[ $ch == ' ' ]]; then
+                    # We don't want the final result to end with <space> which
+                    # is not copy-n-paste friendly.
+                    nu='' lnu=$INF
+                else
+                    nu="${base}\\${ch}" lnu=$(( lbase + 2 ))
+                fi
+
+                # State S: inside '...' (still open)
+                if [[ $ch == \' ]]; then
+                    ns='' lns=$INF
+                elif (( ls <= lbase + 1 )); then
+                    ns="${s}${ch}" lns=$(( ls + 1 ))
+                else
+                    ns="${base}'${ch}" lns=$(( lbase + 2 ))
+                fi
+
+                # State D: inside "..." (still open; '!' forbidden for histexpand)
+                if [[ $ch == '!' ]]; then
+                    nd='' lnd=$INF
+                else
+                    if [[ $ch == $dq_esc ]]; then
+                        d_ch="\\${ch}" d_cost=2
+                    else
+                        d_ch=$ch d_cost=1
+                    fi
+                    if (( ld <= lbase + 1 )); then
+                        nd="${d}${d_ch}" lnd=$(( ld + d_cost ))
+                    else
+                        nd="${base}\"${d_ch}" lnd=$(( lbase + 1 + d_cost ))
+                    fi
+                fi
+
+                u=$nu lu=$lnu
+                s=$ns ls=$lns
+                d=$nd ld=$lnd
+            done
+
+            # Best closed result (break ties in favor of single quotes over unquoted)
+            ret=$u lbase=$lu
+            if (( ls + 1 <= lbase )); then
+                ret="${s}'" lbase=$(( ls + 1 ))
+            fi
+            if (( ld + 1 < lbase )); then
+                ret="${d}\"" lbase=$(( ld + 1 ))
+            fi
+        fi
     fi
 
     local "$1" && _uplevel -u "$1" "$1="'"$1"' "$ret"
